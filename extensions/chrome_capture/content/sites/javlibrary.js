@@ -90,8 +90,10 @@
       command: "notify-cloudflare-challenge",
       site: "javlib",
       serial: sessionStorage.getItem("id") || "",
+      merge_request_id:
+        sessionStorage.getItem("darkeye_merge_request_id") || "",
     };
-    chrome.runtime.sendMessage(payload).catch(() => {});
+    chrome.runtime.sendMessage(attachMergeRequestId(payload)).catch(() => {});
   }
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

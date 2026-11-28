@@ -78,6 +78,7 @@
       .sendMessage({
         command: "notify-cloudflare-challenge",
         site: "minnano",
+        phase: "actress",
         serial: String((state && state.jpName) || ""),
       })
       .catch(() => {});

@@ -1,19 +1,18 @@
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
-#include <event2/bufferevent_ssl.h>
 #include <event2/dns.h>
 #include <event2/event.h>
 #include <event2/http.h>
 #include <event2/keyvalq_struct.h>
 #include <event2/util.h>
-#include <openssl/err.h>
-#include <openssl/ssl.h>
 #include <yyjson.h>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <windows.h>
-#include <wincrypt.h>
 #else
 #include <sys/socket.h>
 #endif
@@ -27,6 +26,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <optional>
@@ -58,6 +58,34 @@ std::string_view trim(std::string_view value) {
     return value.substr(first, value.find_last_not_of(whitespace) - first + 1);
 }
 
+std::string_view trim_text(std::string_view value) {
+    // Match Python str.strip() for UTF-8 API parameters and callback fields.
+    constexpr std::string_view whitespace[] = {
+        "\x1c", "\x1d", "\x1e", "\x1f", u8"\u0085", u8"\u00a0", u8"\u1680",
+        u8"\u2000", u8"\u2001", u8"\u2002", u8"\u2003", u8"\u2004", u8"\u2005",
+        u8"\u2006", u8"\u2007", u8"\u2008", u8"\u2009", u8"\u200a", u8"\u2028",
+        u8"\u2029", u8"\u202f", u8"\u205f", u8"\u3000",
+    };
+    for (;;) {
+        value = trim(value);
+        const auto* next = std::find_if(std::begin(whitespace), std::end(whitespace), [&](auto space) {
+            return value.substr(0, space.size()) == space;
+        });
+        if (next == std::end(whitespace)) break;
+        do { value.remove_prefix(next->size()); } while (value.substr(0, next->size()) == *next);
+    }
+    for (;;) {
+        value = trim(value);
+        const auto ends_with = [&](auto space) {
+            return value.size() >= space.size() && value.substr(value.size() - space.size()) == space;
+        };
+        const auto* next = std::find_if(std::begin(whitespace), std::end(whitespace), ends_with);
+        if (next == std::end(whitespace)) break;
+        do { value.remove_suffix(next->size()); } while (ends_with(*next));
+    }
+    return value;
+}
+
 std::string lowercase(std::string_view value) {
     std::string result(value);
     for (auto& ch : result) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -78,8 +106,8 @@ std::string query_value(std::string_view query, std::string_view key) {
         const auto separator = query.find('&');
         const auto pair = query.substr(0, separator);
         const auto equals = pair.find('=');
-        if (equals != std::string_view::npos && decoded(pair.substr(0, equals), true) == key)
-            result = decoded(pair.substr(equals + 1), true);
+        if (decoded(pair.substr(0, equals), true) == key)
+            result = equals == std::string_view::npos ? "" : decoded(pair.substr(equals + 1), true);
         if (separator == std::string_view::npos) break;
         query.remove_prefix(separator + 1);
     }
@@ -336,7 +364,6 @@ struct Upstream {
     std::string authority;
     std::string prefix;
     ev_uint16_t port = 80;
-    bool tls = false;
 };
 
 std::optional<std::string> environment(const char* name) {
@@ -355,7 +382,7 @@ bool upstream_config(Upstream& config) {
     const auto url = environment("DARKEYE_MAIN_BASE_URL").value_or("http://127.0.0.1:56789");
     Uri uri(evhttp_uri_parse(url.c_str()), evhttp_uri_free);
     const auto scheme = uri ? lowercase(view(evhttp_uri_get_scheme(uri.get()))) : "";
-    if ((scheme != "http" && scheme != "https") ||
+    if (scheme != "http" ||
         view(evhttp_uri_get_host(uri.get())).empty() || evhttp_uri_get_userinfo(uri.get()) ||
         evhttp_uri_get_query(uri.get()) || evhttp_uri_get_fragment(uri.get())) return false;
     config.authority = evhttp_uri_get_host(uri.get());
@@ -363,8 +390,6 @@ bool upstream_config(Upstream& config) {
     if (config.host.front() == '[') config.host = config.host.substr(1, config.host.size() - 2);
     const int port = evhttp_uri_get_port(uri.get());
     if (port == 0 || port > 65535) return false;
-    config.tls = scheme == "https";
-    config.port = config.tls ? 443 : 80;
     if (port > 0) {
         config.port = static_cast<ev_uint16_t>(port);
         config.authority += ':' + std::to_string(port);
@@ -374,41 +399,10 @@ bool upstream_config(Upstream& config) {
     return true;
 }
 
-using TlsContext = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
-
-TlsContext upstream_tls_context() {
-    TlsContext tls(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
-    if (!tls) return tls;
-    SSL_CTX_set_verify(tls.get(), SSL_VERIFY_PEER, nullptr);
-    SSL_CTX_set_default_verify_paths(tls.get());
-    if (environment("SSL_CERT_FILE") || environment("SSL_CERT_DIR")) {
-        ERR_clear_error();
-        return tls;
-    }
-#ifdef _WIN32
-    if (auto roots = CertOpenSystemStoreW(0, L"ROOT")) {
-        PCCERT_CONTEXT cert = nullptr;
-        while ((cert = CertEnumCertificatesInStore(roots, cert)) != nullptr) {
-            const unsigned char* bytes = cert->pbCertEncoded;
-            std::unique_ptr<X509, decltype(&X509_free)> decoded_cert(
-                d2i_X509(nullptr, &bytes, cert->cbCertEncoded), X509_free);
-            if (decoded_cert) X509_STORE_add_cert(SSL_CTX_get_cert_store(tls.get()), decoded_cert.get());
-            ERR_clear_error();
-        }
-        CertCloseStore(roots, 0);
-    }
-#elif defined(__APPLE__)
-    SSL_CTX_load_verify_locations(tls.get(), "/etc/ssl/cert.pem", nullptr);
-#endif
-    ERR_clear_error();
-    return tls;
-}
-
 class Bridge {
 public:
     Bridge(event_base* base, Upstream upstream)
         : base_(base), upstream_(std::move(upstream)),
-          tls_(upstream_.tls ? upstream_tls_context() : TlsContext(nullptr, SSL_CTX_free)),
           dns_(evdns_base_new(base, 1), free_dns),
           http_(evhttp_new(base), evhttp_free), timer_(event_new(base, -1, EV_PERSIST, tick, this), event_free) {}
 
@@ -598,11 +592,11 @@ private:
         if (!validation.valid()) return validation.respond(request);
 
         auto* body = validation.root;
-        const auto id = trim(string_value(yyjson_obj_get(body, "request_id")));
+        const auto id = trim_text(string_value(yyjson_obj_get(body, "request_id")));
         if (id.empty()) return error(request, 400, "request_id required");
 
         auto* string_field = optional_string ? yyjson_obj_get(body, optional_string) : nullptr;
-        const auto value = trim(string_value(string_field));
+        const auto value = trim_text(string_value(string_field));
         const auto failure = string_value(yyjson_obj_get(body, "error"));
         auto* data = yyjson_obj_get(body, data_field);
         auto* sites = yyjson_obj_get(body, "per_site");
@@ -670,29 +664,8 @@ private:
         evhttp_send_reply(request, status, nullptr, evhttp_request_get_input_buffer(response));
     }
 
-    evhttp_connection* upstream_connection() {
-        if (!upstream_.tls)
-            return evhttp_connection_base_new(base_, dns_.get(), upstream_.host.c_str(), upstream_.port);
-        if (!tls_) return nullptr;
-        std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(tls_.get()), SSL_free);
-        if (!ssl) return nullptr;
-        const char* host = upstream_.host.c_str();
-        unsigned char address[16];
-        if (evutil_inet_pton(AF_INET, host, address) == 1 ||
-            evutil_inet_pton(AF_INET6, host, address) == 1) {
-            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), host) != 1) return nullptr;
-        } else if (X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl.get()), host, 0) != 1 ||
-                   SSL_set_tlsext_host_name(ssl.get(), host) != 1) {
-            return nullptr;
-        }
-        auto* transport = bufferevent_openssl_socket_new(
-            base_, -1, ssl.release(), BUFFEREVENT_SSL_CONNECTING, BEV_OPT_CLOSE_ON_FREE);
-        if (!transport) return nullptr;
-        return evhttp_connection_base_bufferevent_new(base_, dns_.get(), transport, host, upstream_.port);
-    }
-
     void forward(evhttp_request* request, std::string_view path, std::string_view query) {
-        auto* connection = upstream_connection();
+        auto* connection = evhttp_connection_base_new(base_, dns_.get(), upstream_.host.c_str(), upstream_.port);
         if (!connection) return error(request, 502, upstream_error);
         const timeval connect_timeout{5, 0};
         const timeval read_timeout{140, 0};
@@ -786,7 +759,7 @@ private:
                 const auto argument = key.substr(prefix.size());
                 if (argument.empty() || argument.find('/') != std::string_view::npos) continue;
                 const auto minnano = command == &actress ? query_value(query, "minnano_url") : "";
-                return dispatch(request, *command, trim(argument), trim(minnano));
+                return dispatch(request, *command, trim_text(argument), trim_text(minnano));
             }
         }
         if (method == EVHTTP_REQ_POST) {
@@ -808,8 +781,9 @@ private:
                 auto* root = validation.root;
                 const auto value = string_value(yyjson_obj_get(root, "url"));
                 if (key == "image") {
-                    if (!valid_image_url(trim(value))) return error(request, 400, "invalid url");
-                    return dispatch(request, image, trim(value));
+                    const auto url = trim_text(value);
+                    if (!valid_image_url(url)) return error(request, 400, "invalid url");
+                    return dispatch(request, image, url);
                 }
                 auto* target = yyjson_obj_get(root, "target");
                 auto* context = yyjson_obj_get(root, "context");
@@ -829,7 +803,6 @@ private:
 
     event_base* base_;
     Upstream upstream_;
-    TlsContext tls_;
     std::unique_ptr<evdns_base, decltype(&free_dns)> dns_;
     std::unique_ptr<evhttp, decltype(&evhttp_free)> http_;
     std::unique_ptr<event, decltype(&event_free)> timer_;
@@ -850,11 +823,14 @@ int run() {
     }
     Upstream upstream;
     if (!upstream_config(upstream)) {
-        std::fputs("DARKEYE_MAIN_BASE_URL must be a valid HTTP or HTTPS base URL.\n", stderr);
+        std::fputs("DARKEYE_MAIN_BASE_URL must be a valid HTTP base URL.\n", stderr);
         return 1;
     }
     std::unique_ptr<event_base, decltype(&event_base_free)> base(event_base_new(), event_base_free);
-    if (!base) return 1;
+    if (!base) {
+        std::fputs("Could not initialize the Mosaic Bridge event loop.\n", stderr);
+        return 1;
+    }
     Bridge bridge(base.get(), std::move(upstream));
     if (!bridge.start(static_cast<ev_uint16_t>(port))) {
         std::fprintf(stderr, "Could not start Mosaic Bridge on 127.0.0.1:%u.\n", port);
@@ -867,16 +843,44 @@ int run() {
     std::unique_ptr<event, decltype(&event_free)> terminate(evsignal_new(base.get(), SIGTERM, stop, base.get()), event_free);
     if (!interrupt || !terminate || event_add(interrupt.get(), nullptr) || event_add(terminate.get(), nullptr)) return 1;
 #endif
-    return event_base_dispatch(base.get()) < 0 ? 1 : 0;
+    if (event_base_dispatch(base.get()) < 0) {
+        std::fputs("The Mosaic Bridge event loop failed.\n", stderr);
+        return 1;
+    }
+    return 0;
 }
+
+#ifdef _WIN32
+void pause_on_console_error() {
+    DWORD process_id;
+    DWORD input_mode;
+    // A new Explorer console belongs to this process alone. A shared terminal
+    // or redirected input must be able to receive the exit code immediately.
+    if (GetConsoleProcessList(&process_id, 1) != 1 ||
+        !GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &input_mode)) return;
+
+    std::fputs("Press Enter to close this window...\n", stderr);
+    int ch;
+    do {
+        ch = std::getchar();
+    } while (ch != '\n' && ch != EOF);
+}
+#endif
 } // namespace
 
 int main() {
 #ifdef _WIN32
+    std::fputs("Starting Mosaic Bridge...\n", stderr);
     WSADATA winsock;
-    if (WSAStartup(MAKEWORD(2, 2), &winsock) != 0) return 1;
+    const int winsock_error = WSAStartup(MAKEWORD(2, 2), &winsock);
+    if (winsock_error != 0) {
+        std::fprintf(stderr, "Could not initialize Winsock (error %d).\n", winsock_error);
+        pause_on_console_error();
+        return 1;
+    }
     const int status = run();
     WSACleanup();
+    if (status != 0) pause_on_console_error();
     return status;
 #else
     std::signal(SIGPIPE, SIG_IGN);

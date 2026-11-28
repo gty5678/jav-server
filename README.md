@@ -63,9 +63,8 @@ build-windows.cmd debug 或 bash ./build-macos.sh arm64 release。
 执行 mosaic-bridge（Windows 上为 mosaic-bridge.exe），访问
 http://127.0.0.1:56790/api/v1/health 验证启动。
 
-DARKEYE_MAIN_BASE_URL 默认是 http://127.0.0.1:56789，可设置 HTTP 或 HTTPS
-上游地址。HTTPS 会验证上游证书和主机名，可用 `SSL_CERT_FILE` 或 `SSL_CERT_DIR`
-指定信任的证书。封面接口接收 HTTP 或 HTTPS URL，由浏览器
+DARKEYE_MAIN_BASE_URL 默认是 http://127.0.0.1:56789，仅接受 HTTP
+上游地址。封面接口接收 HTTP 或 HTTPS URL，由浏览器
 扩展下载。通过 MOSAIC_BRIDGE_PORT 可以临时指定其他监听端口。已发布的扩展仍使用默认端口 56790。服务可按 Ctrl+C 停止。
 
 服务提供健康检查、导航、影片合并、女优资料、热门榜单、封面和其余

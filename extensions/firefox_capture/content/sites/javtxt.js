@@ -79,11 +79,12 @@
         if (seen.indexOf(phase) >= 0) return;
         seen.push(phase);
         sessionStorage.setItem(CF_NOTIFY_KEY, seen.join(","));
-        browser.runtime.sendMessage({
+        browser.runtime.sendMessage(attachMergeRequestId({
             command: "notify-cloudflare-challenge",
             site: "javtxt",
+            phase: phase,
             serial: sessionStorage.getItem("id") || "",
-        }).catch(() => {});
+        })).catch(() => {});
     }
 
     function ensureTaskStartedAt() {

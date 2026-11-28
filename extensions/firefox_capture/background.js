@@ -1,5 +1,6 @@
 // background.js for Firefox (Manifest V2)
 const SERVER_URL = "http://localhost:56790";
+const DARKEYE_URL = "http://127.0.0.1:56789";
 const SSE_URL = `${SERVER_URL}/events`;
 
 let eventSource = null;
@@ -865,7 +866,7 @@ browser.tabs.onRemoved.addListener((tabId) => {
 browser.runtime.onMessage.addListener((message, sender, sendResponse) => {//这个是向服务器发送的消息
     if (message.command === "check_existence") {
         // 批量检查番号是否存在于本地数据库
-        fetch(`${SERVER_URL}/api/v1/check_existence`, {
+        fetch(`${DARKEYE_URL}/api/v1/check_existence`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ items: message.items })
@@ -877,16 +878,18 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {//这�
         return true; // Async response
     }
     if (message.command === "capture_one") {
-        // 接受插件发来的单个id,然后发到本地，触发爬虫
-        fetch(`${SERVER_URL}/api/v1/capture/one`, {
+        fetch(`${DARKEYE_URL}/api/v1/capture/one`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(message.payload)
         })
-        .then(res => res.json())
+        .then(async res => {
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+            return data;
+        })
         .then(data => sendResponse(data))
         .catch(err => sendResponse({ error: err.message }));
-        console.log("DarkEye: 抓取指令 to server", message);
         return true; // Async response
     }
     if (message.command === "get_tab_context") {
@@ -976,9 +979,17 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {//这�
         return true;
     }
     if (message.command === "notify-cloudflare-challenge") {
+        const tabUrl =
+            sender.tab && sender.tab.url ? String(sender.tab.url) : "";
         const body = {
+            url: tabUrl,
             site: message.site != null ? String(message.site) : "",
+            phase: message.phase != null ? String(message.phase) : "",
             serial: message.serial != null ? String(message.serial) : "",
+            merge_request_id:
+                message.merge_request_id != null
+                    ? String(message.merge_request_id)
+                    : "",
         };
         fetch(`${SERVER_URL}/api/v1/cloudflare-challenge-notify`, {
             method: "POST",

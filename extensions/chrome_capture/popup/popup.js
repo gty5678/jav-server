@@ -4,7 +4,7 @@
 
 const serverStatusEl = document.getElementById("server-status");
 
-const SERVER_URL = "http://localhost:56790";
+const DARKEYE_URL = "http://127.0.0.1:56789";
 
 // --- Check Server Status ---
 function checkServerStatus() {
@@ -14,10 +14,10 @@ function checkServerStatus() {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 2000);
   
-  fetch(`${SERVER_URL}/api/v1/health`, { signal: controller.signal })
+  fetch(`${DARKEYE_URL}/api/v1/health`, { signal: controller.signal })
     .then(response => {
       if (response.ok) {
-        serverStatusEl.textContent = "🟢 已连接到 DarkEye Server";
+        serverStatusEl.textContent = "🟢 已连接到 DarkEye 桌面端";
         serverStatusEl.style.color = "#34c759"; // Green
       } else {
         throw new Error("Server error");

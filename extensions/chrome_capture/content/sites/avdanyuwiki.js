@@ -239,9 +239,12 @@
         const payload = {
             command: "notify-cloudflare-challenge",
             site: "avdanyuwiki",
+            phase: "search",
             serial: sessionStorage.getItem("id") || "",
+            merge_request_id:
+                sessionStorage.getItem("darkeye_merge_request_id") || "",
         };
-        sendRuntimeMessage(payload);
+        sendRuntimeMessage(attachMergeRequestId(payload));
     }
 
     function stopAvdanWait() {

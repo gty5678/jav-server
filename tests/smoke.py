@@ -55,6 +55,18 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/desktop/api/v1/cloudflare-challenge-notify":
+            assert json.loads(body) == {
+                "url": "https://example.test/challenge", "site": "javtxt",
+                "phase": "detail", "serial": "TEST-001", "merge_request_id": "request-123",
+            }
+            reply = b'{"status":"success","message":"notified"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+            return
         assert self.path == "/desktop/api/v1/check_existence?q=a%2Bb"
         assert self.headers["X-Business"] == "demo"
         assert self.headers.get("X-Hop") is None
@@ -73,6 +85,7 @@ class Upstream(BaseHTTPRequestHandler):
 def exercise(upstream):
     assert api("GET", "health") == {"status": "ok", "service": "Mosaic Bridge"}
     assert api("GET", "exist") == {"ok": True}
+    assert api("GET", "work/%E3%80%80", expected=400) == {"detail": "serial_number required"}
     assert api("GET", "work/TEST-001", expected=503)["detail"].startswith("no browser")
     assert not api("POST", "image", {"url": "https://example.test/image"})["success"]
     assert api("POST", "navigate", {"url": "https://example.test"})["count"] == 0
@@ -103,17 +116,20 @@ def exercise(upstream):
             timeout = pool.submit(api, "POST", "image", {"url": "https://example.test/timeout"})
             expired = read_event(first)
             assert read_event(second) == expired and expired["type"] == "fetch_cover_image"
-        work = pool.submit(api, "GET", "work/TEST-001")
+        work = pool.submit(api, "GET", "work/%E3%80%80TEST-001%C2%A0")
         event = read_event(first)
         assert read_event(second) == event
         assert event["type"] == "work_merge_fetch" and event["serial_number"] == "TEST-001"
-        actress = pool.submit(api, "GET", "actress/%E6%B5%8B%E8%AF%95?minnano_url=123")
+        actress = pool.submit(api, "GET", "actress/%E6%B5%8B%E8%AF%95?minnano_url=%C2%A0123%E3%80%80")
         act_event = read_event(first)
         assert read_event(second) == act_event
         assert act_event["minnano_url"] == "123" and act_event["actress_jp_name"] == "测试"
         assert api("POST", "actress-fetch-result", {"request_id": act_event["request_id"], "ok": True}) == {"status": "success"}
         assert actress.result()["actress_jp_name"] == "测试"
-        result = {"request_id": event["request_id"], "ok": True, "serial_number": "TEST-001", "merged": {"number": 10**50}}
+        result = {
+            "request_id": "\u00a0" + event["request_id"] + "\u3000", "ok": True,
+            "serial_number": "\u3000TEST-001\u00a0", "merged": {"number": 10**50},
+        }
         assert api("POST", "work-merge-result", result) == {"status": "success"}
         assert work.result() == {"ok": True, "serial_number": "TEST-001", "data": result["merged"], "per_site": {}}
         assert api("POST", "work-merge-result", result) == {"status": "ignored"}
@@ -163,6 +179,10 @@ def exercise(upstream):
         "Connection": "close, X-Hop", "X-Hop": "strip",
     })
     assert status == 418 and headers["X-Upstream"] == "preserved" and body == b"answer:\x00bytes"
+    assert api("POST", "cloudflare-challenge-notify", {
+        "url": "https://example.test/challenge", "site": "javtxt",
+        "phase": "detail", "serial": "TEST-001", "merge_request_id": "request-123",
+    }) == {"status": "success", "message": "notified"}
     upstream.shutdown()
     upstream.server_close()
     assert api("GET", "unavailable", expected=502)["detail"] == "worker proxy upstream unavailable"

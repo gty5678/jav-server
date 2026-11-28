@@ -70,9 +70,11 @@
         const payload = {
             command: "notify-cloudflare-challenge",
             site: "javdb",
+            phase: phase,
             serial: sessionStorage.getItem("id") || "",
+            merge_request_id: sessionStorage.getItem("darkeye_merge_request_id") || "",
         };
-        chrome.runtime.sendMessage(payload).catch(() => {});
+        chrome.runtime.sendMessage(attachMergeRequestId(payload)).catch(() => {});
     }
 
     function stopJavdbWait() {

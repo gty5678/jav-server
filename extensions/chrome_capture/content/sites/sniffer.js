@@ -161,13 +161,14 @@
                     command: "capture_one",
                     payload: payload
                 });
-                if (response && !response.error) {
+                if (response && response.status === "success") {
                     tag.classList.remove("loading");
                     tag.classList.add("exists");
-                    tag.textContent = "已收录";
+                    tag.textContent = "已提交";
+                    tag.title = "DarkEye 已收到采集请求";
                     tag.onclick = null;
                 } else {
-                    throw new Error(response ? response.error : "Unknown error");
+                    throw new Error(response?.error || "DarkEye 未确认采集请求");
                 }
             } catch (e) {
                 console.error("Capture failed", e);
