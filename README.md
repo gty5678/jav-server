@@ -7,7 +7,7 @@ Mosaic 的跨平台 C++17 本地中转服务。使用 Libevent 和 yyjson，默�
 ## 构建
 
 依赖通过 vcpkg manifest 安装。脚本使用 CMake 3.23+、Ninja 和已完成 bootstrap 的
-vcpkg，并把可执行文件放到 out/ 下。
+vcpkg，并把可执行文件以及 `chrome.zip` 和 `firefox.zip` 放到 out/ 下。
 
 **Windows x64**
 
@@ -45,8 +45,12 @@ CMake 和 Ninja。脚本会从普通终端初始化 x64 MSVC 环境，也会查�
 用 VS Code 打开 jav-server 目录。在「运行和调试」中选择相应平台的 Mosaic
 Debug 或 Release，按 F5 会先构建，再启动程序。Windows 使用 Microsoft
 C/C++ 扩展和 x64 MSVC。macOS Apple Silicon 使用 CodeLLDB。VS Code 进程需要能访问 VCPKG_ROOT、
-CMake 和 Ninja。
+CMake 和 Ninja。macOS 脚本也会在项目的 `.cache/vcpkg` 中查找本地 vcpkg。
 可先在设置好环境变量的终端运行 code .。
+
+macOS 启动日志显示在 VS Code 的「调试控制台」。Apple Silicon Debug 在程序入口暂停，
+按 F5 继续后监听 56791。Release 使用 56790，可与浏览器扩展联调。
+用 Shift+F5 停止调试。
 
 Debug 和 Release 各用独立的构建目录。命令行也可以运行
 build-windows.cmd debug 或 bash ./build-macos.sh arm64 release。
@@ -59,13 +63,14 @@ build-windows.cmd debug 或 bash ./build-macos.sh arm64 release。
 执行 mosaic-bridge（Windows 上为 mosaic-bridge.exe），访问
 http://127.0.0.1:56790/api/v1/health 验证启动。
 
-DARKEYE_MAIN_BASE_URL 默认是 http://127.0.0.1:56789，可设置其他 HTTP 上游
-地址。这一版代理支持 HTTP 上游。封面接口接收 HTTP 或 HTTPS URL，由浏览器
+DARKEYE_MAIN_BASE_URL 默认是 http://127.0.0.1:56789，可设置 HTTP 或 HTTPS
+上游地址。HTTPS 会验证上游证书和主机名，可用 `SSL_CERT_FILE` 或 `SSL_CERT_DIR`
+指定信任的证书。封面接口接收 HTTP 或 HTTPS URL，由浏览器
 扩展下载。通过 MOSAIC_BRIDGE_PORT 可以临时指定其他监听端口。已发布的扩展仍使用默认端口 56790。服务可按 Ctrl+C 停止。
 
-迁移覆盖健康检查、导航、影片合并、女优资料、热门榜单、封面和其余
-/api/v1/* 的代理。API 交互文档端点由原 Python 版提供，C++ 版返回精简的
-JSON 参数错误。请求和代理响应的缓冲上限为 42 MiB，可容纳原有的 30 MiB
+服务提供健康检查、导航、影片合并、女优资料、热门榜单、封面和其余
+/api/v1/* 的代理。`/docs` 和 `/redoc` 使用 `/openapi.json` 提供的 Mosaic API
+定义。修改接口后同步更新 `api/openapi.json`。请求和代理响应的缓冲上限为 42 MiB，可容纳原有的 30 MiB
 封面及其 Base64 JSON 封装。
 
 ## 联调测试

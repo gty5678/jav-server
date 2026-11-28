@@ -26,7 +26,12 @@
       "program": "${workspaceFolder}/build/macos-arm64-debug/mosaic-bridge",
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Mosaic: Build macOS Apple Silicon Debug",
-      "terminal": "integrated"
+      "terminal": "console",
+      "internalConsoleOptions": "openOnSessionStart",
+      "stopOnEntry": true,
+      "env": {
+        "MOSAIC_BRIDGE_PORT": "56791"
+      }
     },
     {
       "name": "Mosaic: macOS Apple Silicon Release",
@@ -35,7 +40,8 @@
       "program": "${workspaceFolder}/build/macos-arm64-release/mosaic-bridge",
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Mosaic: Build macOS Apple Silicon Release",
-      "terminal": "integrated"
+      "terminal": "console",
+      "internalConsoleOptions": "openOnSessionStart"
     }
   ]
 }

@@ -1,17 +1,23 @@
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
+#include <event2/bufferevent_ssl.h>
 #include <event2/dns.h>
 #include <event2/event.h>
 #include <event2/http.h>
 #include <event2/keyvalq_struct.h>
 #include <event2/util.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <yyjson.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <windows.h>
+#include <wincrypt.h>
 #else
 #include <sys/socket.h>
 #endif
+#include "documents.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -135,13 +141,6 @@ struct Json {
     }
 };
 
-JsonDoc read_json(evhttp_request* request) {
-    auto* input = evhttp_request_get_input_buffer(request);
-    const auto* bytes = evbuffer_pullup(input, -1);
-    return JsonDoc(bytes ? yyjson_read(reinterpret_cast<const char*>(bytes), evbuffer_get_length(input),
-        YYJSON_READ_BIGNUM_AS_RAW) : nullptr, yyjson_doc_free);
-}
-
 std::string_view string_value(yyjson_val* val) {
     return yyjson_is_str(val) ? std::string_view(yyjson_get_str(val), yyjson_get_len(val)) : std::string_view{};
 }
@@ -158,6 +157,122 @@ void error(evhttp_request* request, int code, std::string_view detail) {
     json.str("detail", detail);
     reply(request, code, json.serialize());
 }
+
+class BodyValidation {
+public:
+    explicit BodyValidation(evhttp_request* request) {
+        auto* buffer = evhttp_request_get_input_buffer(request);
+        const auto size = evbuffer_get_length(buffer);
+        const auto* data = reinterpret_cast<const char*>(evbuffer_pullup(buffer, -1));
+        yyjson_read_err parse_error{};
+        if (size && data) {
+            document_.reset(yyjson_read_opts(const_cast<char*>(data), size, YYJSON_READ_BIGNUM_AS_RAW,
+                                            nullptr, &parse_error));
+        }
+        root = yyjson_doc_get_root(document_.get());
+        if (size && !root) {
+            auto* issue = add("json_invalid", "JSON decode error", nullptr, parse_error.pos, nullptr);
+            yyjson_mut_obj_remove_key(issue, "input");
+            yyjson_mut_obj_add_obj(details_.doc.get(), issue, "input");
+            auto* context = yyjson_mut_obj_add_obj(details_.doc.get(), issue, "ctx");
+            yyjson_mut_obj_add_strcpy(details_.doc.get(), context, "error",
+                                    parse_error.msg ? parse_error.msg : "Expecting value");
+        } else if (!root || yyjson_is_null(root)) {
+            missing({}, nullptr);
+        } else if (!yyjson_is_obj(root)) {
+            add("model_attributes_type", "Input should be a valid dictionary or object to extract fields from",
+                {}, {}, root);
+        }
+    }
+
+    enum class Type { string, nullable_string, dictionary, strings };
+
+    void field(const char* name, Type type, bool required = false) {
+        auto* value = yyjson_obj_get(root, name);
+        if (!value) {
+            if (required) missing(name, root);
+            return;
+        }
+        if (yyjson_is_null(value) && type != Type::string) return;
+        switch (type) {
+        case Type::string:
+        case Type::nullable_string:
+            if (!yyjson_is_str(value)) string_error(name, {}, value);
+            break;
+        case Type::dictionary:
+            if (!yyjson_is_obj(value))
+                add("dict_type", "Input should be a valid dictionary", name, {}, value);
+            break;
+        case Type::strings:
+            if (!yyjson_is_arr(value)) {
+                add("list_type", "Input should be a valid list", name, {}, value);
+                break;
+            }
+            std::size_t index, size;
+            yyjson_val* item;
+            yyjson_arr_foreach(value, index, size, item) {
+                if (!yyjson_is_str(item)) string_error(name, index, item);
+            }
+            break;
+        }
+    }
+
+    bool boolean(const char* name) {
+        auto* value = yyjson_obj_get(root, name);
+        if (!value) {
+            missing(name, root);
+            return false;
+        }
+        if (yyjson_is_bool(value)) return yyjson_get_bool(value);
+        if (yyjson_is_num(value)) {
+            const auto number = yyjson_get_num(value);
+            if (number == 0 || number == 1) return number == 1;
+        } else if (yyjson_is_str(value)) {
+            const auto text = lowercase(string_value(value));
+            if (text == "1" || text == "true" || text == "t" || text == "yes" ||
+                text == "y" || text == "on") return true;
+            if (text == "0" || text == "false" || text == "f" || text == "no" ||
+                text == "n" || text == "off") return false;
+        } else {
+            add("bool_type", "Input should be a valid boolean", name, {}, value);
+            return false;
+        }
+        add("bool_parsing", "Input should be a valid boolean, unable to interpret input", name, {}, value);
+        return false;
+    }
+
+    bool valid() const { return yyjson_mut_arr_size(errors_) == 0; }
+    void respond(evhttp_request* request) const { reply(request, 422, details_.serialize()); }
+    yyjson_val* root = nullptr;
+
+private:
+    yyjson_mut_val* add(const char* type, const char* message, const char* field,
+                        std::optional<std::size_t> index, yyjson_val* value) {
+        auto* doc = details_.doc.get();
+        auto* issue = yyjson_mut_arr_add_obj(doc, errors_);
+        yyjson_mut_obj_add_str(doc, issue, "type", type);
+        auto* location = yyjson_mut_obj_add_arr(doc, issue, "loc");
+        yyjson_mut_arr_add_str(doc, location, "body");
+        if (field) yyjson_mut_arr_add_str(doc, location, field);
+        if (index) yyjson_mut_arr_add_uint(doc, location, *index);
+        yyjson_mut_obj_add_str(doc, issue, "msg", message);
+        if (value) yyjson_mut_obj_add_val(doc, issue, "input", yyjson_val_mut_copy(doc, value));
+        else yyjson_mut_obj_add_null(doc, issue, "input");
+        return issue;
+    }
+
+    void missing(const char* field, yyjson_val* value) {
+        add("missing", "Field required", field, {}, value);
+    }
+
+    void string_error(const char* field, std::optional<std::size_t> index, yyjson_val* value) {
+        add("string_type", "Input should be a valid string", field, index, value);
+    }
+
+    JsonDoc document_{nullptr, yyjson_doc_free};
+    Json details_;
+    yyjson_mut_val* errors_ = yyjson_mut_obj_add_arr(details_.doc.get(), details_.root, "detail");
+};
 
 void image_failure(evhttp_request* request, std::string_view message) {
     Json json;
@@ -221,6 +336,7 @@ struct Upstream {
     std::string authority;
     std::string prefix;
     ev_uint16_t port = 80;
+    bool tls = false;
 };
 
 std::optional<std::string> environment(const char* name) {
@@ -238,7 +354,8 @@ std::optional<std::string> environment(const char* name) {
 bool upstream_config(Upstream& config) {
     const auto url = environment("DARKEYE_MAIN_BASE_URL").value_or("http://127.0.0.1:56789");
     Uri uri(evhttp_uri_parse(url.c_str()), evhttp_uri_free);
-    if (!uri || lowercase(view(evhttp_uri_get_scheme(uri.get()))) != "http" ||
+    const auto scheme = uri ? lowercase(view(evhttp_uri_get_scheme(uri.get()))) : "";
+    if ((scheme != "http" && scheme != "https") ||
         view(evhttp_uri_get_host(uri.get())).empty() || evhttp_uri_get_userinfo(uri.get()) ||
         evhttp_uri_get_query(uri.get()) || evhttp_uri_get_fragment(uri.get())) return false;
     config.authority = evhttp_uri_get_host(uri.get());
@@ -246,6 +363,8 @@ bool upstream_config(Upstream& config) {
     if (config.host.front() == '[') config.host = config.host.substr(1, config.host.size() - 2);
     const int port = evhttp_uri_get_port(uri.get());
     if (port == 0 || port > 65535) return false;
+    config.tls = scheme == "https";
+    config.port = config.tls ? 443 : 80;
     if (port > 0) {
         config.port = static_cast<ev_uint16_t>(port);
         config.authority += ':' + std::to_string(port);
@@ -255,10 +374,42 @@ bool upstream_config(Upstream& config) {
     return true;
 }
 
+using TlsContext = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+
+TlsContext upstream_tls_context() {
+    TlsContext tls(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    if (!tls) return tls;
+    SSL_CTX_set_verify(tls.get(), SSL_VERIFY_PEER, nullptr);
+    SSL_CTX_set_default_verify_paths(tls.get());
+    if (environment("SSL_CERT_FILE") || environment("SSL_CERT_DIR")) {
+        ERR_clear_error();
+        return tls;
+    }
+#ifdef _WIN32
+    if (auto roots = CertOpenSystemStoreW(0, L"ROOT")) {
+        PCCERT_CONTEXT cert = nullptr;
+        while ((cert = CertEnumCertificatesInStore(roots, cert)) != nullptr) {
+            const unsigned char* bytes = cert->pbCertEncoded;
+            std::unique_ptr<X509, decltype(&X509_free)> decoded_cert(
+                d2i_X509(nullptr, &bytes, cert->cbCertEncoded), X509_free);
+            if (decoded_cert) X509_STORE_add_cert(SSL_CTX_get_cert_store(tls.get()), decoded_cert.get());
+            ERR_clear_error();
+        }
+        CertCloseStore(roots, 0);
+    }
+#elif defined(__APPLE__)
+    SSL_CTX_load_verify_locations(tls.get(), "/etc/ssl/cert.pem", nullptr);
+#endif
+    ERR_clear_error();
+    return tls;
+}
+
 class Bridge {
 public:
     Bridge(event_base* base, Upstream upstream)
-        : base_(base), upstream_(std::move(upstream)), dns_(evdns_base_new(base, 1), free_dns),
+        : base_(base), upstream_(std::move(upstream)),
+          tls_(upstream_.tls ? upstream_tls_context() : TlsContext(nullptr, SSL_CTX_free)),
+          dns_(evdns_base_new(base, 1), free_dns),
           http_(evhttp_new(base), evhttp_free), timer_(event_new(base, -1, EV_PERSIST, tick, this), event_free) {}
 
     ~Bridge() {
@@ -428,40 +579,34 @@ private:
         hold({request, command.kind, id, std::string(argument), Clock::now() + (cover ? 30s : 120s)});
     }
 
-    void callback(evhttp_request* request, const Command& command, yyjson_val* body) {
-        auto* id_value = yyjson_obj_get(body, "request_id");
-        auto* ok_value = yyjson_obj_get(body, "ok");
-        auto* error_value = yyjson_obj_get(body, "error");
-        if (!yyjson_is_str(id_value) || !yyjson_is_bool(ok_value) ||
-            (error_value && !yyjson_is_null(error_value) && !yyjson_is_str(error_value)))
-            return error(request, 422, "invalid callback fields");
-        const auto id = trim(string_value(id_value));
-        if (id.empty()) return error(request, 400, "request_id required");
-
+    void callback(evhttp_request* request, const Command& command) {
+        BodyValidation validation(request);
+        if (!validation.valid()) return validation.respond(request);
+        using Type = BodyValidation::Type;
+        validation.field("request_id", Type::string, true);
+        const bool ok = validation.boolean("ok");
         const char* optional_string = nullptr;
         if (command.kind == Kind::work || command.kind == Kind::actress) optional_string = command.field;
         if (command.kind == Kind::image) optional_string = "content_base64";
+        const char* data_field = command.kind == Kind::work ? "merged" : "data";
+        if (command.kind == Kind::work || command.kind == Kind::actress)
+            validation.field(data_field, Type::dictionary);
+        if (command.kind == Kind::work) validation.field("per_site", Type::dictionary);
+        if (command.kind == Kind::top) validation.field("names", Type::strings);
+        validation.field("error", Type::nullable_string);
+        if (optional_string) validation.field(optional_string, Type::nullable_string);
+        if (!validation.valid()) return validation.respond(request);
+
+        auto* body = validation.root;
+        const auto id = trim(string_value(yyjson_obj_get(body, "request_id")));
+        if (id.empty()) return error(request, 400, "request_id required");
+
         auto* string_field = optional_string ? yyjson_obj_get(body, optional_string) : nullptr;
-        if (string_field && !yyjson_is_null(string_field) && !yyjson_is_str(string_field))
-            return error(request, 422, "invalid callback fields");
         const auto value = trim(string_value(string_field));
-        const auto failure = string_value(error_value);
-        auto* data = yyjson_obj_get(body, command.kind == Kind::work ? "merged" : "data");
+        const auto failure = string_value(yyjson_obj_get(body, "error"));
+        auto* data = yyjson_obj_get(body, data_field);
         auto* sites = yyjson_obj_get(body, "per_site");
         auto* names = yyjson_obj_get(body, "names");
-        if ((command.kind == Kind::work || command.kind == Kind::actress) &&
-            data && !yyjson_is_null(data) && !yyjson_is_obj(data))
-            return error(request, 422, "invalid callback fields");
-        if (command.kind == Kind::work && sites && !yyjson_is_null(sites) && !yyjson_is_obj(sites))
-            return error(request, 422, "invalid callback fields");
-        if (command.kind == Kind::top && names && !yyjson_is_null(names)) {
-            if (!yyjson_is_arr(names)) return error(request, 422, "invalid callback fields");
-            std::size_t index, size;
-            yyjson_val* name;
-            yyjson_arr_foreach(names, index, size, name) {
-                if (!yyjson_is_str(name)) return error(request, 422, "invalid callback fields");
-            }
-        }
 
         const auto found = std::find_if(held_.begin(), held_.end(), [&](const auto& item) {
             return item.second.kind == command.kind && item.second.id == id;
@@ -470,7 +615,6 @@ private:
             return reply(request, 200, command.kind == Kind::image ? R"({"status":"success"})" : R"({"status":"ignored"})");
 
         const auto waiting = take(found->first);
-        const bool ok = yyjson_get_bool(ok_value);
         Json result;
         if (command.kind == Kind::image) {
             const auto message = ok ? image_error(value) : (failure.empty() ? "失败" : failure);
@@ -502,8 +646,7 @@ private:
             } else {
                 result.empty_container("names", true);
             }
-            if (failure.empty()) result.null("error");
-            else result.str("error", failure);
+            if (!failure.empty()) result.str("error", failure);
             reply(waiting.request, 200, result.serialize());
         }
         reply(request, 200, R"({"status":"success"})");
@@ -515,7 +658,8 @@ private:
         if (!proxy.downstream) return;
         auto* request = proxy.bridge->take(proxy.downstream).request;
         proxy.downstream = nullptr;
-        if (!response) return error(request, 502, upstream_error);
+        const int status = response ? evhttp_request_get_response_code(response) : 0;
+        if (status < 100 || status > 599) return error(request, 502, upstream_error);
         auto* headers = evhttp_request_get_output_headers(request);
         auto* source = evhttp_request_get_input_headers(response);
         copy_proxy_headers(headers, source);
@@ -523,14 +667,39 @@ private:
             const char* length = evhttp_find_header(source, "Content-Length");
             if (length) evhttp_add_header(headers, "Content-Length", length);
         }
-        evhttp_send_reply(request, evhttp_request_get_response_code(response), nullptr,
-                          evhttp_request_get_input_buffer(response));
+        evhttp_send_reply(request, status, nullptr, evhttp_request_get_input_buffer(response));
+    }
+
+    evhttp_connection* upstream_connection() {
+        if (!upstream_.tls)
+            return evhttp_connection_base_new(base_, dns_.get(), upstream_.host.c_str(), upstream_.port);
+        if (!tls_) return nullptr;
+        std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(tls_.get()), SSL_free);
+        if (!ssl) return nullptr;
+        const char* host = upstream_.host.c_str();
+        unsigned char address[16];
+        if (evutil_inet_pton(AF_INET, host, address) == 1 ||
+            evutil_inet_pton(AF_INET6, host, address) == 1) {
+            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), host) != 1) return nullptr;
+        } else if (X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl.get()), host, 0) != 1 ||
+                   SSL_set_tlsext_host_name(ssl.get(), host) != 1) {
+            return nullptr;
+        }
+        auto* transport = bufferevent_openssl_socket_new(
+            base_, -1, ssl.release(), BUFFEREVENT_SSL_CONNECTING, BEV_OPT_CLOSE_ON_FREE);
+        if (!transport) return nullptr;
+        return evhttp_connection_base_bufferevent_new(base_, dns_.get(), transport, host, upstream_.port);
     }
 
     void forward(evhttp_request* request, std::string_view path, std::string_view query) {
-        auto* connection = evhttp_connection_base_new(base_, dns_.get(), upstream_.host.c_str(), upstream_.port);
+        auto* connection = upstream_connection();
         if (!connection) return error(request, 502, upstream_error);
-        evhttp_connection_set_timeout(connection, 140);
+        const timeval connect_timeout{5, 0};
+        const timeval read_timeout{140, 0};
+        const timeval write_timeout{20, 0};
+        evhttp_connection_set_connect_timeout_tv(connection, &connect_timeout);
+        evhttp_connection_set_read_timeout_tv(connection, &read_timeout);
+        evhttp_connection_set_write_timeout_tv(connection, &write_timeout);
         evhttp_connection_set_max_body_size(connection, 42 * mib);
         proxies_.push_back({this, connection, nullptr});
         auto& proxy = proxies_.back();
@@ -598,6 +767,13 @@ private:
             send_event(request, ": connected\n\n");
             return;
         }
+        if (method == EVHTTP_REQ_GET || method == EVHTTP_REQ_HEAD) {
+            constexpr auto html = "text/html; charset=utf-8";
+            if (path == "/docs") return reply(request, 200, api_documents::swagger, html);
+            if (path == "/docs/oauth2-redirect") return reply(request, 200, api_documents::swagger_oauth2_redirect, html);
+            if (path == "/redoc") return reply(request, 200, api_documents::redoc, html);
+            if (path == "/openapi.json") return reply(request, 200, api_documents::openapi);
+        }
         if (path.compare(0, api.size(), api) != 0) return error(request, 404, "Not Found");
         const auto key = std::string_view(path).substr(api.size());
         if (method == EVHTTP_REQ_GET) {
@@ -616,25 +792,27 @@ private:
         if (method == EVHTTP_REQ_POST) {
             for (const auto* command : commands) {
                 if (key == command->callback) {
-                    const auto body = read_json(request);
-                    return callback(request, *command, yyjson_doc_get_root(body.get()));
+                    return callback(request, *command);
                 }
             }
             if (key == "navigate" || key == "image") {
-                const auto body = read_json(request);
-                auto* root = yyjson_doc_get_root(body.get());
-                auto* url = yyjson_obj_get(root, "url");
-                if (!yyjson_is_str(url)) return error(request, 422, "url must be a string");
-                const auto value = string_value(url);
+                BodyValidation validation(request);
+                if (!validation.valid()) return validation.respond(request);
+                using Type = BodyValidation::Type;
+                validation.field("url", Type::string, true);
+                if (key == "navigate") {
+                    validation.field("target", Type::string);
+                    validation.field("context", Type::dictionary);
+                }
+                if (!validation.valid()) return validation.respond(request);
+                auto* root = validation.root;
+                const auto value = string_value(yyjson_obj_get(root, "url"));
                 if (key == "image") {
                     if (!valid_image_url(trim(value))) return error(request, 400, "invalid url");
                     return dispatch(request, image, trim(value));
                 }
                 auto* target = yyjson_obj_get(root, "target");
                 auto* context = yyjson_obj_get(root, "context");
-                if ((target && !yyjson_is_str(target)) ||
-                    (context && !yyjson_is_null(context) && !yyjson_is_obj(context)))
-                    return error(request, 422, "invalid navigate fields");
                 Json message;
                 message.str("type", "navigate");
                 message.str("url", value);
@@ -651,6 +829,7 @@ private:
 
     event_base* base_;
     Upstream upstream_;
+    TlsContext tls_;
     std::unique_ptr<evdns_base, decltype(&free_dns)> dns_;
     std::unique_ptr<evhttp, decltype(&evhttp_free)> http_;
     std::unique_ptr<event, decltype(&event_free)> timer_;
@@ -671,7 +850,7 @@ int run() {
     }
     Upstream upstream;
     if (!upstream_config(upstream)) {
-        std::fputs("DARKEYE_MAIN_BASE_URL must be a valid http:// base URL.\n", stderr);
+        std::fputs("DARKEYE_MAIN_BASE_URL must be a valid HTTP or HTTPS base URL.\n", stderr);
         return 1;
     }
     std::unique_ptr<event_base, decltype(&event_base_free)> base(event_base_new(), event_base_free);

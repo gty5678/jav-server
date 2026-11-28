@@ -76,7 +76,13 @@ def exercise(upstream):
     assert api("GET", "work/TEST-001", expected=503)["detail"].startswith("no browser")
     assert not api("POST", "image", {"url": "https://example.test/image"})["success"]
     assert api("POST", "navigate", {"url": "https://example.test"})["count"] == 0
-    assert api("POST", "work-merge-result", {}, expected=422)["detail"]
+    assert api("POST", "work-merge-result", {}, expected=422)["detail"] == [
+        {"type": "missing", "loc": ["body", field], "msg": "Field required", "input": {}}
+        for field in ("request_id", "ok")
+    ]
+    assert api("POST", "work-merge-result", {"request_id": "unknown", "ok": "true"}) == {"status": "ignored"}
+    status, _, schema = call("GET", "/openapi.json")
+    assert status == 200 and "/events" in json.loads(schema)["paths"]
 
     status, headers, _ = call("OPTIONS", "/api/v1/image", headers={
         "Origin": "chrome-extension://example",
@@ -109,7 +115,7 @@ def exercise(upstream):
         assert actress.result()["actress_jp_name"] == "测试"
         result = {"request_id": event["request_id"], "ok": True, "serial_number": "TEST-001", "merged": {"number": 10**50}}
         assert api("POST", "work-merge-result", result) == {"status": "success"}
-        assert work.result() == {"ok": True, "serial_number": "TEST-001", "data": result["merged"], "per_site": {}, "error": None}
+        assert work.result() == {"ok": True, "serial_number": "TEST-001", "data": result["merged"], "per_site": {}}
         assert api("POST", "work-merge-result", result) == {"status": "ignored"}
 
         top = pool.submit(api, "GET", "top-actresses")
