@@ -474,7 +474,7 @@ function maybeNotifyCrawlerBacklog() {
       const count = tabs.length;
       if (count >= CRAWLER_BACKLOG_THRESHOLD && backlogWarningArmed) {
         backlogWarningArmed = false;
-        fetch(`${SERVER_URL}/api/v1/crawler-backlog-warning`, {
+        fetch(`${DARKEYE_URL}/api/v1/crawler-backlog-warning`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -949,7 +949,7 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {//è¿™ä
         } else {
             payload.data = message.data;
         }
-        fetch(`${SERVER_URL}/api/v1/minnano-actress-capture`, {
+        fetch(`${DARKEYE_URL}/api/v1/minnano-actress-capture`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
@@ -991,7 +991,7 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {//è¿™ä
                     ? String(message.merge_request_id)
                     : "",
         };
-        fetch(`${SERVER_URL}/api/v1/cloudflare-challenge-notify`, {
+        fetch(`${DARKEYE_URL}/api/v1/cloudflare-challenge-notify`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
