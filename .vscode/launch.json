@@ -1,0 +1,41 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Mosaic: MSVC x64 Debug",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/windows-x64-debug/mosaic-bridge.exe",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Mosaic: Build MSVC x64 Debug",
+      "externalConsole": false
+    },
+    {
+      "name": "Mosaic: MSVC x64 Release",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/windows-x64-release/mosaic-bridge.exe",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Mosaic: Build MSVC x64 Release",
+      "externalConsole": false
+    },
+    {
+      "name": "Mosaic: macOS Apple Silicon Debug",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/macos-arm64-debug/mosaic-bridge",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Mosaic: Build macOS Apple Silicon Debug",
+      "terminal": "integrated"
+    },
+    {
+      "name": "Mosaic: macOS Apple Silicon Release",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/macos-arm64-release/mosaic-bridge",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Mosaic: Build macOS Apple Silicon Release",
+      "terminal": "integrated"
+    }
+  ]
+}
