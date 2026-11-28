@@ -11,8 +11,8 @@ if [[ "$(uname -s)" != Darwin ]]; then
 fi
 
 case "${1:-$(uname -m)}" in
-    arm64) preset=macos-arm64 ;;
-    x86_64|x64) preset=macos-x64 ;;
+    arm64) preset=macos-arm64; architecture=arm64 ;;
+    x86_64|x64) preset=macos-x64; architecture=x86_64 ;;
     *) echo "Usage: bash build-macos.sh [arm64|x64] [debug|release]" >&2; exit 2 ;;
 esac
 
@@ -22,11 +22,11 @@ case "${2:-}" in
     *) echo "Usage: bash build-macos.sh [arm64|x64] [debug|release]" >&2; exit 2 ;;
 esac
 
-if ! xcode-select -p >/dev/null 2>&1; then
-    echo "Install the Xcode Command Line Tools with xcode-select --install." >&2
+if ! macos_sdk="$(xcrun --sdk macosx --show-sdk-path)" || [[ ! -d "$macos_sdk" ]]; then
+    echo "The active Xcode tools must provide a macOS SDK. Check xcode-select or run xcode-select --install." >&2
     exit 1
 fi
-project_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+project_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 # GUI-launched VS Code may inherit only the system paths.
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 for tool in cmake ninja; do
@@ -42,11 +42,30 @@ if [[ ! -x "$VCPKG_ROOT/vcpkg" ||
     exit 1
 fi
 # Resolve a relative VCPKG_ROOT before switching to the project directory.
-VCPKG_ROOT="$(cd -- "$VCPKG_ROOT" && pwd)"
+VCPKG_ROOT="$(CDPATH= cd -- "$VCPKG_ROOT" && pwd -P)"
 export VCPKG_ROOT
 
+# The pinned Libevent still declares CMake 3.1 compatibility. CMake 4
+# needs a policy floor when an older vcpkg checkout builds this dependency.
+export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
+export VCPKG_KEEP_ENV_VARS="${VCPKG_KEEP_ENV_VARS:+$VCPKG_KEEP_ENV_VARS;}CMAKE_POLICY_VERSION_MINIMUM"
+
 cd -- "$project_dir"
-cmake --preset "$preset"
-cmake --build "build/$preset"
-cmake --install "build/$preset" --prefix "out/$preset"
-printf 'Built %s/out/%s/mosaic-bridge\n' "$PWD" "$preset"
+build_dir="$project_dir/build/$preset"
+output_dir="$project_dir/out/$preset"
+cmake --preset "$preset" -DCMAKE_OSX_SYSROOT="$macos_sdk"
+cmake --build "$build_dir"
+cmake --install "$build_dir" --prefix "$output_dir"
+
+executable="$output_dir/mosaic-bridge"
+if [[ ! -f "$executable" || ! -x "$executable" ||
+      ! -s "$output_dir/chrome.zip" || ! -s "$output_dir/firefox.zip" ]]; then
+    echo "Incomplete package in $output_dir. Expected mosaic-bridge, chrome.zip and firefox.zip." >&2
+    exit 1
+fi
+installed_architecture="$(xcrun --sdk macosx lipo -archs "$executable")"
+if [[ "$installed_architecture" != "$architecture" ]]; then
+    echo "Expected $architecture in $executable, found $installed_architecture." >&2
+    exit 1
+fi
+printf 'Built %s\n' "$executable"
