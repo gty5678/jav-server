@@ -53,7 +53,37 @@ export VCPKG_KEEP_ENV_VARS="${VCPKG_KEEP_ENV_VARS:+$VCPKG_KEEP_ENV_VARS;}CMAKE_P
 cd -- "$project_dir"
 build_dir="$project_dir/build/$preset"
 output_dir="$project_dir/out/$preset"
-cmake --preset "$preset" -DCMAKE_OSX_SYSROOT="$macos_sdk"
+toolchain="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cache_file="$build_dir/CMakeCache.txt"
+cmake_files="$build_dir/CMakeFiles"
+cached_toolchain=""
+if [[ -f "$cache_file" ]]; then
+    cached_toolchain="$(sed -n 's/^CMAKE_TOOLCHAIN_FILE:[^=]*=//p' "$cache_file")"
+fi
+
+# A failed configure can update the cache while CMakeSystem.cmake still points
+# at the old checkout. Check both before CMake tries to include it again.
+for system_file in "$cmake_files"/*/CMakeSystem.cmake; do
+    [[ -f "$system_file" ]] || continue
+    system_toolchain="$(sed -n 's|^include("\(.*/scripts/buildsystems/vcpkg\.cmake\)")$|\1|p' "$system_file")"
+    if [[ -n "$system_toolchain" && "$system_toolchain" != "$toolchain" ]]; then
+        cached_toolchain="$system_toolchain"
+        break
+    fi
+done
+
+if [[ -n "$cached_toolchain" && "$cached_toolchain" != "$toolchain" ]]; then
+    backup_dir="$(mktemp -d "$build_dir/.cmake-stale.XXXXXX")"
+    echo "vcpkg toolchain changed from $cached_toolchain to $toolchain." >&2
+    echo "Moving previous CMake configuration to $backup_dir." >&2
+    for entry in "$cache_file" "$cmake_files"; do
+        if [[ -e "$entry" ]]; then
+            mv -- "$entry" "$backup_dir/"
+        fi
+    done
+fi
+
+cmake --preset "$preset" -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DCMAKE_OSX_SYSROOT="$macos_sdk"
 cmake --build "$build_dir"
 cmake --install "$build_dir" --prefix "$output_dir"
 
