@@ -49,13 +49,12 @@ CMake 和 Ninja。macOS 脚本也会在项目的 `.cache/vcpkg` 中查找本地 
 可先在设置好环境变量的终端运行 code .。
 
 macOS 启动日志显示在 VS Code 的「调试控制台」。Apple Silicon Debug 在程序入口暂停，
-按 F5 继续后监听 56791。Release 使用 56790，可与浏览器扩展联调。
-用 Shift+F5 停止调试。
+按 F5 继续后监听 56790。Release 直接监听 56790。用 Shift+F5 停止调试。
 
 Debug 和 Release 各用独立的构建目录。命令行也可以运行
 build-windows.cmd debug 或 bash ./build-macos.sh arm64 release。
-如果 56790 已被占用，可以在启动 VS Code 前设置 MOSAIC_BRIDGE_PORT，
-或在 launch.json 的对应启动项里添加环境变量。
+与现有浏览器扩展联调时，先释放扩展使用的 56790。需要临时调试其他端口时，
+可修改 launch.json 中对应启动项的 MOSAIC_BRIDGE_PORT。
 
 
 ## 运行

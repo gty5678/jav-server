@@ -28,9 +28,11 @@
       "preLaunchTask": "Mosaic: Build macOS Apple Silicon Debug",
       "terminal": "console",
       "internalConsoleOptions": "openOnSessionStart",
-      "stopOnEntry": true,
+      "preRunCommands": [
+        "breakpoint set --name main --one-shot true"
+      ],
       "env": {
-        "MOSAIC_BRIDGE_PORT": "56791"
+        "MOSAIC_BRIDGE_PORT": "56790"
       }
     },
     {
@@ -41,7 +43,10 @@
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Mosaic: Build macOS Apple Silicon Release",
       "terminal": "console",
-      "internalConsoleOptions": "openOnSessionStart"
+      "internalConsoleOptions": "openOnSessionStart",
+      "env": {
+        "MOSAIC_BRIDGE_PORT": "56790"
+      }
     }
   ]
 }
